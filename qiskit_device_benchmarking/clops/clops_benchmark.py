@@ -22,9 +22,7 @@ from qiskit.transpiler import CouplingMap
 from qiskit_ibm_runtime import QiskitRuntimeService, Session
 from qiskit_ibm_runtime import SamplerV2 as Sampler
 from qiskit_ibm_runtime import SamplerOptions
-from qiskit_ibm_runtime.options import TwirlingOptions
 from qiskit_ibm_runtime.ibm_backend import Backend
-from qiskit_ibm_runtime.execution_span import ExecutionSpan, ExecutionSpans
 
 import qiskit_device_benchmarking.utilities.graph_utils as gu
 
@@ -597,11 +595,15 @@ def run_twirled(
         return_metadata=True,
         **(circuit_kwargs or {}),
     )
-    twirling_opts = TwirlingOptions(
-        num_randomizations=num_circuits,
-        shots_per_randomization=shots,
-        enable_gates=True,
-    )
+    # A dict rather than a TwirlingOptions instance: qiskit-ibm-runtime 0.52 moved
+    # the Sampler onto the Executor, and its SamplerOptions now only accepts
+    # qiskit_ibm_runtime.options_models.TwirlingOptions, not the older
+    # qiskit_ibm_runtime.options.TwirlingOptions. Both versions accept a dict.
+    twirling_opts = {
+        "num_randomizations": num_circuits,
+        "shots_per_randomization": shots,
+        "enable_gates": True,
+    }
     experimental_opts = {"execution": {"fast_parametric_update": True}}
     options = SamplerOptions(twirling=twirling_opts, experimental=experimental_opts)
     if execution_path:
@@ -663,6 +665,40 @@ def run_parameterized(
     metadata["parameterization"] = "rzsx_3param_per_qubit_per_layer"
 
     return job, metadata
+
+
+def _sub_job_timing(metadata):
+    """Return (start, stop, shots executed) for each sub-job of a Sampler result
+
+    qiskit-ibm-runtime 0.52 runs the Sampler on the Executor, which reports
+    sub-job timing as ``metadata["executor"].chunk_timing``. Each chunk's parts
+    count elements of the quantum program (one randomization or one parameter
+    set), and each element runs ``metadata["shots"]`` shots. Older versions
+    report ``metadata["execution"]["execution_spans"]``, whose sizes already
+    count shots.
+
+    Args:
+        metadata: the ``metadata`` of a Sampler ``PrimitiveResult``
+
+    Returns:
+        A list of (start, stop, shots) tuples, one per sub-job
+    """
+
+    if "executor" in metadata:
+        shots_per_element = metadata["shots"]
+        return [
+            (
+                chunk.start,
+                chunk.stop,
+                sum(part.size for part in chunk.parts) * shots_per_element,
+            )
+            for chunk in metadata["executor"].chunk_timing
+        ]
+
+    return [
+        (span.start, span.stop, span.size)
+        for span in metadata["execution"]["execution_spans"]
+    ]
 
 
 def clops_label(width, layers, shots):
@@ -820,21 +856,22 @@ class clops_benchmark:
         without having to run huge number of circuits"""
 
         result = self.job.result()
-        execution_spans: ExecutionSpans = result.metadata["execution"][
-            "execution_spans"
-        ]
-        spans = execution_spans.sort()
-        span: ExecutionSpan
-        sum_size: int = 0
+        # (start, stop, shots executed) for each sub-job
+        chunks = _sub_job_timing(result.metadata)
+        if len(chunks) < 2:
+            raise ValueError(
+                "CLOPS needs at least 2 timed sub-jobs to skip the pipeline fill, "
+                "got %d. Local (fake backend) runs do not report sub-job timing, "
+                "and a small job may run as a single sub-job." % len(chunks)
+            )
+        chunks.sort(key=lambda chunk: chunk[0])
 
-        for span in spans:
-            sum_size += span.size
-
-        end_time_last_sub_job = spans.stop
-        end_time_first_sub_job = spans[0].stop
+        sum_size = sum(size for _, _, size in chunks)
+        end_time_last_sub_job = max(stop for _, stop, _ in chunks)
+        end_time_first_sub_job = chunks[0][1]
 
         clops = round(
-            ((sum_size - spans[0].size) * self.job_attributes["layers"])
+            ((sum_size - chunks[0][2]) * self.job_attributes["layers"])
             / (end_time_last_sub_job - end_time_first_sub_job).total_seconds()
         )
 
